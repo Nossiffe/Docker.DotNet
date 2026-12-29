@@ -192,6 +192,7 @@ jobs:
       - name: Test (${{ matrix.docker.name }})
         run: |
           # TRIAL ONLY: run all three projects and keep their output for the summary step.
+          set -o pipefail
           status=0
           for project in Docker.DotNet.Tests Docker.DotNet.TestsV2 Docker.DotNet.Tests.StrictJson; do
             "./test/$project/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/$project" 2>&1 | tee -a /tmp/test-output.log || status=1
@@ -206,4 +207,7 @@ jobs:
       # TRIAL ONLY: list the failed tests at the end of the log.
       - name: Failed tests (trial only)
         if: ${{ always() && matrix.docker.name == 'podman' }}
-        run: grep -E -A3 '^failed ' /tmp/test-output.log || true
+        run: |
+          sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/test-output.log > /tmp/test-output.txt
+          grep -E -A4 '^[[:space:]]*failed ' /tmp/test-output.txt || true
+          grep -E '^[[:space:]]*(Test run summary|total:|failed:|succeeded:|skipped:)' /tmp/test-output.txt || true
