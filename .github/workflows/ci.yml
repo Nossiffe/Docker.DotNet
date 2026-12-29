@@ -191,11 +191,19 @@ jobs:
 
       - name: Test (${{ matrix.docker.name }})
         run: |
-          ./test/Docker.DotNet.Tests/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/Docker.DotNet.Tests
-          ./test/Docker.DotNet.TestsV2/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/Docker.DotNet.TestsV2
-          ./test/Docker.DotNet.Tests.StrictJson/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/Docker.DotNet.Tests.StrictJson
+          # TRIAL ONLY: run all three projects and keep their output for the summary step.
+          status=0
+          for project in Docker.DotNet.Tests Docker.DotNet.TestsV2 Docker.DotNet.Tests.StrictJson; do
+            "./test/$project/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/$project" 2>&1 | tee -a /tmp/test-output.log || status=1
+          done
+          exit $status
         env:
           DOCKER_HOST: ${{ matrix.docker.docker_host }}
           DOCKER_TLS_VERIFY: ${{ matrix.docker.tls_verify }}
           DOCKER_CERT_PATH: ${{ matrix.docker.cert_path }}
           DOCKER_DOTNET_NATIVE_HTTP_ENABLED: ${{ matrix.docker.native_http }}
+
+      # TRIAL ONLY: list the failed tests at the end of the log.
+      - name: Failed tests (trial only)
+        if: ${{ always() && matrix.docker.name == 'podman' }}
+        run: grep -E -A3 '^failed ' /tmp/test-output.log || true
