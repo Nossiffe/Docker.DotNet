@@ -158,6 +158,59 @@ jobs:
           cat /tmp/podman/service.log
           exit 1
 
+      # TRIAL ONLY: call the Podman API by hand to see why 3 tests fail.
+      - name: Probe the Podman API (trial only)
+        if: ${{ matrix.docker.name == 'podman' }}
+        continue-on-error: true
+        run: |
+          set +e
+          sock=/tmp/podman/podman.sock
+          api() { curl --silent --show-error --unix-socket "$sock" "$@"; echo; }
+          uri() { jq -rn --arg value "$1" '$value | @uri'; }
+
+          echo "::group::Image, as the test fixture gets it"
+          api -X POST "http://localhost/images/create?fromImage=alpine&tag=3.20" > /dev/null
+          images=$(api "http://localhost/images/json?filters=$(uri '{"reference":{"alpine:3.20":true}}')")
+          echo "$images" | jq 'map({Id, RepoTags})'
+          image_id=$(echo "$images" | jq -r '.[0].Id')
+          echo "::endgroup::"
+
+          echo "::group::ancestor filter"
+          container_id=$(api -X POST -H "Content-Type: application/json" \
+            -d "{\"Image\":\"$image_id\",\"Entrypoint\":[\"/bin/sh\",\"-c\",\"sleep 600\"]}" \
+            "http://localhost/containers/create" | jq -r .Id)
+          api "http://localhost/containers/$container_id/json" | jq '{Image, ConfigImage: .Config.Image}'
+          for value in "$image_id" "${image_id#sha256:}" "alpine:3.20"; do
+            echo "ancestor = $value"
+            api "http://localhost/containers/json?all=true&filters=$(uri "{\"ancestor\":{\"$value\":true}}")" | jq -c 'map({Id, Image, ImageID})'
+          done
+          echo "::endgroup::"
+
+          echo "::group::top"
+          api -X POST "http://localhost/containers/$container_id/start"
+          sleep 2
+          api "http://localhost/containers/$container_id/top" | jq -c .
+          echo "::endgroup::"
+
+          echo "::group::events"
+          inspect_id=$(api "http://localhost/images/alpine:3.20/json" | jq -r .Id)
+          echo "Image ID from inspect: $inspect_id"
+          without_image='{"event":{"tag":true,"untag":true},"type":{"image":true}}'
+          with_image="{\"event\":{\"tag\":true,\"untag\":true},\"type\":{\"image\":true},\"image\":{\"$inspect_id\":true}}"
+          timeout 10 curl --silent --no-buffer --unix-socket "$sock" "http://localhost/events?filters=$(uri "$without_image")" > /tmp/events-without-image.log &
+          timeout 10 curl --silent --no-buffer --unix-socket "$sock" "http://localhost/events?filters=$(uri "$with_image")" > /tmp/events-with-image.log &
+          sleep 3
+          api -X POST "http://localhost/images/alpine:3.20/tag?repo=alpine&tag=probe"
+          api -X DELETE "http://localhost/images/alpine:probe"
+          wait
+          echo "--- without the image filter"
+          cat /tmp/events-without-image.log
+          echo "--- with the image filter"
+          cat /tmp/events-with-image.log
+          echo "::endgroup::"
+
+          api -X DELETE "http://localhost/containers/$container_id?force=true" > /dev/null
+
       - name: Wait for Docker to be healthy (2375)
         if: ${{ matrix.docker.needs_dind && matrix.docker.docker_host == 'tcp://localhost:2375' }}
         run: |
