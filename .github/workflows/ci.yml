@@ -6,163 +6,36 @@ on:
       - main
 
 jobs:
-  build:
+  # TRIAL ONLY: reproduce the Podman filter difference with the commands of trial/repro.sh.
+  repro:
     runs-on: ubuntu-24.04
-    services:
-      # Docker without TLS (plain TCP) !DEPRECATED! with next docker release
-      docker-without-tls:
-        image: docker:29.1.1-dind
-        env:
-          DOCKER_TLS_CERTDIR: ""
-        ports:
-          - 2375:2375
-        options: >-
-          --privileged
-
-      # Docker with TLS (secure TCP)
-      docker-with-tls:
-        image: docker:29.1.1-dind
-        env:
-          DOCKER_TLS_CERTDIR: /certs
-        ports:
-          - 2376:2376
-        options: >-
-          --privileged
-        volumes:
-          - /home/runner/certs:/certs
-
-    strategy:
-      fail-fast: false
-      matrix:
-        dotnet:
-          - tfm: net10.0
-          - tfm: net11.0
-        docker:
-          - name: unix
-            docker_host: unix:///var/run/docker.sock
-            tls_verify: ""
-            cert_path: ""
-            native_http: 0
-            needs_dind: false
-          - name: unix-native
-            docker_host: unix:///var/run/docker.sock
-            tls_verify: ""
-            cert_path: ""
-            native_http: 1
-            needs_dind: false
-          - name: tcp-2375
-            docker_host: tcp://localhost:2375
-            tls_verify: ""
-            cert_path: ""
-            native_http: 0
-            needs_dind: true
-          - name: tcp-2376-tls
-            docker_host: tcp://localhost:2376
-            tls_verify: 1
-            cert_path: /home/runner/certs/client
-            native_http: 0
-            needs_dind: true
-          - name: tcp-2375-native
-            docker_host: tcp://localhost:2375
-            tls_verify: ""
-            cert_path: ""
-            native_http: 1
-            needs_dind: true
-          - name: tcp-2376-tls-native
-            docker_host: tcp://localhost:2376
-            tls_verify: 1
-            cert_path: /home/runner/certs/client
-            native_http: 1
-            needs_dind: true
-          - name: ssh
-            docker_host: ssh://runner@localhost
-            tls_verify: ""
-            cert_path: ""
-            native_http: 0
-            needs_dind: false
-
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
 
-      - name: Setup .NET Core
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          # 11.x builds every target framework. The tests are native AOT, so
-          # they do not need a .NET runtime.
-          dotnet-version: 11.x
-
-      - name: Build
-        run: >-
-          dotnet build
-          --configuration Release
-          --framework ${{ matrix.dotnet.tfm }}
-
-      - name: Create client PKCS#12 bundle
-        if: ${{ matrix.docker.tls_verify == 1 }}
+      - name: Ubuntu rootless Podman
         run: |
-          sudo chown -R $USER:$USER $HOME/certs
-          openssl pkcs12 -export \
-            -out "$HOME/certs/client/client.pfx" \
-            -inkey "$HOME/certs/client/key.pem" \
-            -in "$HOME/certs/client/cert.pem" \
-            -certfile "$HOME/certs/client/ca.pem" \
-            -passout pass:
+          sudo sysctl --write kernel.apparmor_restrict_unprivileged_userns=0
+          mkdir -p /tmp/podman
+          nohup podman system service --time=0 unix:///tmp/podman/podman.sock > /tmp/podman/service.log 2>&1 &
+          sleep 3
+          podman version
+          SOCK=/tmp/podman/podman.sock bash trial/repro.sh
 
-      - name: Setup SSH server
-        if: ${{ matrix.docker.name == 'ssh' }}
+      - name: Latest Podman
         run: |
-          sudo apt-get update
-          sudo apt-get install --yes openssh-server
-          # Each request opens a new SSH connection. Allow more than 10 pending ones.
-          echo "MaxStartups 100" | sudo tee /etc/ssh/sshd_config.d/docker-dotnet.conf
-          sudo systemctl restart ssh
-          mkdir -p -m 700 ~/.ssh
-          ssh-keygen -q -t ed25519 -N "" -f ~/.ssh/id_ed25519
-          cat ~/.ssh/id_ed25519.pub >> ~/.ssh/authorized_keys
-          chmod 600 ~/.ssh/authorized_keys
-          ssh-keyscan localhost >> ~/.ssh/known_hosts
-          docker --host=ssh://runner@localhost version
-
-      - name: Wait for Docker to be healthy (2375)
-        if: ${{ matrix.docker.needs_dind && matrix.docker.docker_host == 'tcp://localhost:2375' }}
-        run: |
-          for i in {1..10}; do
-            if docker --host=tcp://localhost:2375 version; then
-              echo "Docker is ready on port 2375"
-              exit 0
+          mkdir -p /tmp/podman-latest
+          docker run --detach --privileged --name podman-latest --volume /tmp/podman-latest:/run/podman-latest \
+            quay.io/podman/stable:latest podman system service --time=0 unix:///run/podman-latest/podman.sock
+          for _ in {1..30}; do
+            if sudo test -S /tmp/podman-latest/podman.sock; then
+              break
             fi
-            echo "Waiting for Docker on port 2375..."
-            sleep 3
+            sleep 2
           done
-          echo "Docker on port 2375 did not become ready in time."
-          exit 1
-
-      - name: Wait for Docker to be healthy (2376)
-        if: ${{ matrix.docker.needs_dind && matrix.docker.docker_host == 'tcp://localhost:2376' }}
-        run: |
-          for i in {1..10}; do
-            if docker --host=tcp://localhost:2376 --tlsverify \
-              --tlscacert="$HOME/certs/client/ca.pem" \
-              --tlscert="$HOME/certs/client/cert.pem" \
-              --tlskey="$HOME/certs/client/key.pem" version; then
-              echo "Docker is ready on port 2376"
-              exit 0
-            fi
-            echo "Waiting for Docker on port 2376..."
-            sleep 3
-          done
-          echo "Docker on port 2376 did not become ready in time."
-          exit 1
-
-      - name: Test (${{ matrix.docker.name }})
-        run: |
-          ./test/Docker.DotNet.Tests/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/Docker.DotNet.Tests
-          ./test/Docker.DotNet.TestsV2/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/Docker.DotNet.TestsV2
-          ./test/Docker.DotNet.Tests.StrictJson/bin/Release/${{ matrix.dotnet.tfm }}/linux-x64/publish/Docker.DotNet.Tests.StrictJson
-        env:
-          DOCKER_HOST: ${{ matrix.docker.docker_host }}
-          DOCKER_TLS_VERIFY: ${{ matrix.docker.tls_verify }}
-          DOCKER_CERT_PATH: ${{ matrix.docker.cert_path }}
-          DOCKER_DOTNET_NATIVE_HTTP_ENABLED: ${{ matrix.docker.native_http }}
+          sudo chmod 755 /tmp/podman-latest
+          sudo chmod 666 /tmp/podman-latest/podman.sock
+          docker exec podman-latest podman version
+          docker exec podman-latest podman info
+          podman() { docker exec podman-latest podman "$@"; }
+          export -f podman
+          SOCK=/tmp/podman-latest/podman.sock bash trial/repro.sh
